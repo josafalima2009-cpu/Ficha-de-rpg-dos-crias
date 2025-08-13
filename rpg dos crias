@@ -1,0 +1,596 @@
+'use client';
+
+import React, { useState, useEffect, useCallback, useRef, useMemo, useContext, createContext } from 'react';
+import { useToast } from "@/hooks/use-toast";
+import type { CharacterAttributes, CharacterSheetData, CharacterSkills, Ability } from '@/lib/types';
+import { v4 as uuidv4 } from 'uuid';
+import { useRouter } from 'next/navigation';
+
+const LOCAL_STORAGE_KEY = 'characterSheets';
+
+const emptyAttributes: CharacterAttributes = {
+  Força: 10, Agilidade: 10, Resistência_Mágica: 10, Inteligência: 10, Sabedoria: 10,
+  Constituição: 10, Carisma: 10, Destreza: 10, Cura: 10, Sorte: 10,
+};
+
+const emptySkills: CharacterSkills = {};
+
+// Trauma Lists
+const lightTraumas = ["Insônia", "Ansiedade", "Pesadelos Recorrentes", "Paranoia Leve", "Tiques Nervosos", "Compulsão Alimentar", "Apatia"];
+const moderateTraumas = ["Alucinações Auditivas", "Fobia Intensa", "Apatia Profunda", "Comportamento Compulsivo", "Amnésia Parcial", "Automutilação Leve"];
+const severeTraumas = ["Alucinações Visuais", "Múltiplas Personalidades", "Catatonia", "Crença Delirante Forte", "Tendências Suicidas", "Sadismo"];
+
+
+type CharacterContextValue = {
+    characterId: string | null;
+    characterName: string;
+    setCharacterName: React.Dispatch<React.SetStateAction<string>>;
+    characterRace: string;
+    setCharacterRace: React.Dispatch<React.SetStateAction<string>>;
+    attributes: CharacterAttributes;
+    setAttributes: React.Dispatch<React.SetStateAction<CharacterAttributes>>;
+    level: number;
+    setLevel: React.Dispatch<React.SetStateAction<number>>;
+    xp: number;
+    setXp: React.Dispatch<React.SetStateAction<number>>;
+    currentHp: number;
+    setCurrentHp: React.Dispatch<React.SetStateAction<number>>;
+    maxHp: number;
+    setMaxHp: React.Dispatch<React.SetStateAction<number>>;
+    currentMp: number;
+    setCurrentMp: React.Dispatch<React.SetStateAction<number>>;
+    maxMp: number;
+    setMaxMp: React.Dispatch<React.SetStateAction<number>>;
+    currentSanity: number;
+    setCurrentSanity: React.Dispatch<React.SetStateAction<number>>;
+    maxSanity: number;
+    setMaxSanity: React.Dispatch<React.SetStateAction<number>>;
+    restoreAllStats: () => void;
+    mentalProblems: string;
+    setMentalProblems: React.Dispatch<React.SetStateAction<string>>;
+    skills: CharacterSkills;
+    setSkills: React.Dispatch<React.SetStateAction<CharacterSkills>>;
+    passivePerks: Ability[];
+    setPassivePerks: React.Dispatch<React.SetStateAction<Ability[]>>;
+    activeSkills: Ability[];
+    setActiveSkills: React.Dispatch<React.SetStateAction<Ability[]>>;
+    naturalAptitude: string;
+    setNaturalAptitude: React.Dispatch<React.SetStateAction<string>>;
+    handleAttributeChange: (attribute: string, value: string) => void;
+};
+
+type ManagerContextValue = {
+    savedSheets: CharacterSheetData[];
+    isSaving: boolean;
+    deleteSheet: (id?: string, name?: string) => Promise<void>;
+    saveCharacterSheet: () => Promise<string | null>;
+    loadSheetFromFile: (data: Omit<CharacterSheetData, 'id' | 'lastUpdated'>) => void;
+};
+
+type CharacterContextType = {
+    character: CharacterContextValue | null;
+    manager: ManagerContextValue | null;
+    isLoading: boolean;
+};
+
+const CharacterContext = createContext<CharacterContextType | null>(null);
+
+const getAllSheetsFromStorage = (): CharacterSheetData[] => {
+    try {
+        const sheetsJson = localStorage.getItem(LOCAL_STORAGE_KEY);
+        if (!sheetsJson) return [];
+        const sheets = JSON.parse(sheetsJson);
+        return Array.isArray(sheets) ? sheets : [];
+    } catch (error) {
+        console.error("Failed to parse sheets from localStorage", error);
+        return [];
+    }
+};
+
+const getSheetFromStorage = (id: string): CharacterSheetData | null => {
+    const sheets = getAllSheetsFromStorage();
+    return sheets.find(sheet => sheet.id === id) || null;
+};
+
+
+export function CharacterProvider({ children, characterId: charIdFromUrl }: { children: React.ReactNode, characterId?: string }) {
+    const { toast } = useToast();
+    const router = useRouter();
+
+    const [isLoading, setIsLoading] = useState(true);
+    const [isSaving, setIsSaving] = useState(false);
+    
+    // Manager State
+    const [savedSheets, setSavedSheets] = useState<CharacterSheetData[]>([]);
+    
+    // Character State
+    const [characterId, setCharacterId] = useState<string | null>(null);
+    const [characterName, setCharacterName] = useState('');
+    const [characterRace, setCharacterRace] = useState('');
+    const [attributes, setAttributes] = useState<CharacterAttributes>(emptyAttributes);
+    const [level, setLevel] = useState(1);
+    const [xp, setXp] = useState(0);
+    const [currentHp, setCurrentHp] = useState(20);
+    const [maxHp, setMaxHp] = useState(20);
+    const [currentMp, setCurrentMp] = useState(20);
+    const [maxMp, setMaxMp] = useState(20);
+    const [currentSanity, setCurrentSanity] = useState(20);
+    const [maxSanity, setMaxSanity] = useState(20);
+    const [mentalProblems, setMentalProblems] = useState('');
+    const [skills, setSkills] = useState<CharacterSkills>(emptySkills);
+    const [passivePerks, setPassivePerks] = useState<Ability[]>([]);
+    const [activeSkills, setActiveSkills] = useState<Ability[]>([]);
+    const [naturalAptitude, setNaturalAptitude] = useState('');
+
+    const prevLevelRef = useRef(level);
+    const isImportingRef = useRef(false);
+    const triggeredMadnessLevels = useRef<number[]>([]);
+    const prevAttributesRef = useRef<CharacterAttributes | null>(null);
+    const isInitialLoadRef = useRef(true);
+    
+    const loadSheetData = useCallback((sheetData: CharacterSheetData | null) => {
+        isInitialLoadRef.current = true;
+        
+        setCharacterId(sheetData?.id ?? null);
+        setCharacterName(sheetData?.name ?? '');
+        setCharacterRace(sheetData?.race ?? '');
+        
+        const loadedAttributes = sheetData?.attributes ?? { ...emptyAttributes };
+        setAttributes(loadedAttributes);
+        prevAttributesRef.current = loadedAttributes;
+
+        setLevel(sheetData?.status.level ?? 1);
+        setXp(sheetData?.status.xp ?? 0);
+        setCurrentHp(sheetData?.status.currentHp ?? 20);
+        setMaxHp(sheetData?.status.maxHp ?? 20);
+        setCurrentMp(sheetData?.status.currentMp ?? 20);
+        setMaxMp(sheetData?.status.maxMp ?? 20);
+        setCurrentSanity(sheetData?.status.currentSanity ?? 20);
+        setMaxSanity(sheetData?.status.maxSanity ?? 20);
+        setMentalProblems(sheetData?.mentalProblems ?? '');
+        setSkills(sheetData?.skills ?? { ...emptySkills });
+        setPassivePerks(sheetData?.passivePerks || []);
+        setActiveSkills(sheetData?.activeSkills || []);
+        setNaturalAptitude(sheetData?.naturalAptitude ?? '');
+        
+        prevLevelRef.current = sheetData?.status.level ?? 1;
+
+        const madnessPercentage = sheetData ? ((sheetData.status.maxSanity - sheetData.status.currentSanity) / sheetData.status.maxSanity) * 100 : 0;
+        const newTriggeredLevels: number[] = [];
+        if (madnessPercentage >= 25) newTriggeredLevels.push(25);
+        if (madnessPercentage >= 50) newTriggeredLevels.push(50);
+        if (madnessPercentage >= 75) newTriggeredLevels.push(75);
+        if (madnessPercentage >= 100) newTriggeredLevels.push(100);
+        triggeredMadnessLevels.current = newTriggeredLevels;
+
+        setTimeout(() => {
+            isInitialLoadRef.current = false;
+        }, 50);
+
+    }, []);
+
+    // Effect for loading all sheets for the manager panel
+    useEffect(() => {
+        setSavedSheets(getAllSheetsFromStorage());
+    }, []);
+    
+    
+    // Effect for loading the current sheet based on URL
+    useEffect(() => {
+        if (!charIdFromUrl || charIdFromUrl === 'novo') {
+            loadSheetData(null);
+            setIsLoading(false);
+            return;
+        }
+    
+        setIsLoading(true);
+        const sheetData = getSheetFromStorage(charIdFromUrl);
+    
+        if (sheetData) {
+            loadSheetData(sheetData);
+        } else {
+            toast({ variant: 'destructive', title: 'Ficha não encontrada', description: 'A ficha não foi encontrada no armazenamento local.' });
+            router.replace('/personagem/novo');
+        }
+        setIsLoading(false);
+    }, [charIdFromUrl, router, toast, loadSheetData]);
+
+    const handleAttributeChange = useCallback((attribute: string, value: string) => {
+        setAttributes(prev => ({ ...prev, [attribute]: parseInt(value, 10) || 0 }));
+    }, []);
+
+    // Effect for attribute changes impacting stats
+    useEffect(() => {
+        if (isInitialLoadRef.current) return;
+        
+        const newMaxHp = 10 + (attributes.Constituição || 0);
+        const newMaxMp = 10 + (attributes.Inteligência || 0);
+        const newMaxSanity = 10 + (attributes.Sabedoria || 0);
+    
+        if (prevAttributesRef.current) {
+            const oldMaxHp = 10 + (prevAttributesRef.current.Constituição || 0);
+            const oldMaxMp = 10 + (prevAttributesRef.current.Inteligência || 0);
+            const oldMaxSanity = 10 + (prevAttributesRef.current.Sabedoria || 0);
+
+            const hpDiff = newMaxHp - oldMaxHp;
+            const mpDiff = newMaxMp - oldMaxMp;
+            const sanityDiff = newMaxSanity - oldMaxSanity;
+    
+            setCurrentHp(prev => prev + hpDiff);
+            setCurrentMp(prev => prev + mpDiff);
+            setCurrentSanity(prev => prev + sanityDiff);
+        }
+    
+        setMaxHp(newMaxHp);
+        setMaxMp(newMaxMp);
+        setMaxSanity(newMaxSanity);
+    
+        prevAttributesRef.current = attributes;
+    
+    }, [attributes.Constituição, attributes.Inteligência, attributes.Sabedoria]);
+
+    useEffect(() => {
+        if (isInitialLoadRef.current || isImportingRef.current) return;
+        if (prevLevelRef.current === level) return;
+        
+        const levelDifference = level - prevLevelRef.current;
+        if (levelDifference !== 0) {
+            setAttributes(prev => {
+                const newAttributes = { ...prev };
+                Object.keys(newAttributes).forEach(key => {
+                    if (key !== 'Sorte') newAttributes[key] = (newAttributes[key] || 0) + levelDifference;
+                });
+                return newAttributes;
+            });
+            setTimeout(() => toast({
+                title: `Nível ${levelDifference > 0 ? 'Aumentado' : 'Diminuído'}!`,
+                description: `Atributos (exceto Sorte) mudaram em ${levelDifference > 0 ? '+' : ''}${levelDifference}.`
+            }), 0);
+        }
+        prevLevelRef.current = level;
+    }, [level, toast]);
+
+    // Effect for automatic level up
+    useEffect(() => {
+        if (isInitialLoadRef.current || isImportingRef.current) return;
+    
+        let currentLevel = level;
+        let currentXp = xp;
+        let xpToNextLevel = 100 * currentLevel;
+        let leveledUp = false;
+    
+        while (currentXp >= xpToNextLevel) {
+            currentXp -= xpToNextLevel;
+            currentLevel += 1;
+            xpToNextLevel = 100 * currentLevel;
+            leveledUp = true;
+        }
+    
+        if (leveledUp) {
+            toast({
+                title: 'Subiu de Nível!',
+                description: `Você alcançou o nível ${currentLevel}!`,
+            });
+            // These need to be set in order to trigger other effects correctly
+            setLevel(currentLevel);
+            setXp(currentXp);
+        }
+    }, [xp, level, toast]);
+
+    // Effect for Sanity Changes and Mental Problems
+    useEffect(() => {
+        if (isInitialLoadRef.current || isImportingRef.current) return;
+
+        const madnessPercentage = maxSanity > 0 ? ((maxSanity - currentSanity) / maxSanity) * 100 : 0;
+
+        const addMentalProblem = (traumaList: string[], level: number, title: string, variant: 'default' | 'destructive' = 'default') => {
+            if (triggeredMadnessLevels.current.includes(level)) return;
+
+            const existingProblems = mentalProblems.split(',').map(p => p.trim()).filter(p => p);
+            const availableTraumas = traumaList.filter(t => !existingProblems.includes(t));
+            
+            if (availableTraumas.length === 0) {
+                 if (!triggeredMadnessLevels.current.includes(level)) {
+                    triggeredMadnessLevels.current.push(level);
+                }
+                return;
+            };
+
+            const newProblem = availableTraumas[Math.floor(Math.random() * availableTraumas.length)];
+
+            setMentalProblems(prev => prev ? `${prev}, ${newProblem}` : newProblem);
+            toast({ variant, title: title, description: `Você adquiriu: ${newProblem}` });
+            
+            triggeredMadnessLevels.current.push(level);
+            triggeredMadnessLevels.current.sort((a,b) => a - b);
+        };
+        
+        if (madnessPercentage < 25) {
+            triggeredMadnessLevels.current = triggeredMadnessLevels.current.filter(l => l >= 25);
+        }
+        if (madnessPercentage < 50) {
+            triggeredMadnessLevels.current = triggeredMadnessLevels.current.filter(l => l >= 50);
+        }
+        if (madnessPercentage < 75) {
+             triggeredMadnessLevels.current = triggeredMadnessLevels.current.filter(l => l >= 75);
+        }
+
+        if (madnessPercentage >= 100) {
+            if (!triggeredMadnessLevels.current.includes(100)) {
+                setMentalProblems(prev => prev ? `${prev}, Mente Quebrada` : 'Mente Quebrada');
+                toast({ variant: 'destructive', title: 'PERDA DE PERSONAGEM', description: 'A escuridão consumiu sua mente.' });
+                triggeredMadnessLevels.current.push(100);
+            }
+        }
+        if (madnessPercentage >= 75) {
+            addMentalProblem(severeTraumas, 75, 'Loucura Grave', 'destructive');
+        }
+        if (madnessPercentage >= 50) {
+            addMentalProblem(moderateTraumas, 50, 'Loucura Moderada', 'destructive');
+        }
+        if (madnessPercentage >= 25) {
+            addMentalProblem(lightTraumas, 25, 'Sanidade Abalada');
+        }
+
+    }, [currentSanity, maxSanity, mentalProblems, toast]);
+
+    const restoreAllStats = useCallback(() => {
+        setCurrentHp(maxHp);
+        setCurrentMp(maxMp);
+        setCurrentSanity(maxSanity);
+        toast({ title: 'Atributos Restaurados', description: 'HP, MP e Sanidade estão no máximo!' });
+    }, [maxHp, maxMp, maxSanity, toast]);
+
+    const saveCharacterSheet = async (): Promise<string | null> => {
+        if (!characterName.trim()) {
+            toast({ variant: 'destructive', title: 'Nome Obrigatório', description: 'O nome do personagem é obrigatório.' });
+            return null;
+        }
+        setIsSaving(true);
+        const idToSave = characterId || uuidv4();
+
+        const currentSheetData: CharacterSheetData = {
+            id: idToSave,
+            name: characterName, race: characterRace, attributes,
+            status: { currentHp, currentMp, currentSanity, xp, level, maxHp, maxMp, maxSanity },
+            skills, 
+            passivePerks, 
+            activeSkills, 
+            naturalAptitude, mentalProblems,
+            lastUpdated: new Date().toISOString(),
+        };
+
+        try {
+            const allSheets = getAllSheetsFromStorage();
+            const sheetIndex = allSheets.findIndex(sheet => sheet.id === idToSave);
+
+            if (sheetIndex > -1) {
+                allSheets[sheetIndex] = currentSheetData;
+            } else {
+                allSheets.push(currentSheetData);
+            }
+            
+            allSheets.sort((a, b) => new Date(b.lastUpdated!).getTime() - new Date(a.lastUpdated!).getTime());
+            
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(allSheets));
+            setSavedSheets(allSheets);
+            
+            toast({ title: 'Ficha Salva!', description: `"${characterName}" foi salva localmente.` });
+            
+            if (!characterId) {
+                setCharacterId(idToSave);
+                router.replace(`/personagem/${idToSave}`);
+            }
+            return idToSave;
+        } catch (e) {
+            console.error("Error saving sheet to localStorage: ", e);
+            toast({ variant: 'destructive', title: 'Erro ao Salvar', description: 'Não foi possível salvar a ficha localmente.' });
+            return null;
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const deleteSheet = async (id?: string, name?: string) => {
+        const idToDelete = id || characterId;
+        if (!idToDelete || !name) {
+            toast({ variant: 'destructive', title: 'Erro', description: 'ID da ficha não encontrado.' });
+            return;
+        }
+
+        if (!window.confirm(`Você tem certeza que quer deletar "${name}"? Esta ação não pode ser desfeita.`)) return;
+
+        setIsSaving(true);
+        try {
+            let allSheets = getAllSheetsFromStorage();
+            allSheets = allSheets.filter(sheet => sheet.id !== idToDelete);
+            localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(allSheets));
+            setSavedSheets(allSheets);
+            
+            toast({ title: 'Ficha Excluída', description: `"${name}" foi excluída localmente.` });
+            
+            if (characterId === idToDelete) {
+                router.replace('/personagem/novo');
+            }
+        } catch (e) {
+            console.error("Error deleting sheet:", e);
+            toast({ variant: 'destructive', title: 'Erro ao Excluir' });
+        } finally {
+            setIsSaving(false);
+        }
+    };
+    
+    const loadSheetFromFile = useCallback((data: Omit<CharacterSheetData, 'id' | 'lastUpdated'>) => {
+        const fullData = { 
+            ...data,
+            id: '', 
+            lastUpdated: new Date().toISOString(),
+            passivePerks: data.passivePerks || [],
+            activeSkills: data.activeSkills || [],
+        };
+        
+        router.replace('/personagem/novo');
+        
+        isImportingRef.current = true;
+
+        setTimeout(() => {
+            loadSheetData(fullData as CharacterSheetData);
+
+            setTimeout(() => {
+                isImportingRef.current = false;
+            }, 100);
+
+        }, 50);
+    }, [router, loadSheetData]);
+
+
+    const characterContextValue: CharacterContextValue | null = useMemo(() => ({
+        characterId, characterName, setCharacterName, characterRace, setCharacterRace,
+        attributes, setAttributes, level, setLevel, xp, setXp,
+        currentHp, setCurrentHp, maxHp, setMaxHp,
+        currentMp, setCurrentMp, maxMp, setMaxMp,
+        currentSanity, setCurrentSanity, maxSanity, setMaxSanity,
+        restoreAllStats, mentalProblems, setMentalProblems,
+        skills, setSkills, passivePerks, setPassivePerks,
+        activeSkills, setActiveSkills, naturalAptitude, setNaturalAptitude,
+        handleAttributeChange
+    }), [
+        characterId, characterName, characterRace, attributes, level, xp,
+        currentHp, maxHp, currentMp, maxMp, currentSanity, maxSanity,
+        restoreAllStats, mentalProblems, skills, passivePerks, activeSkills,
+        naturalAptitude, handleAttributeChange
+    ]);
+
+    const managerContextValue: ManagerContextValue | null = useMemo(() => ({
+        savedSheets, isSaving, deleteSheet, saveCharacterSheet, loadSheetFromFile
+    }), [savedSheets, isSaving, deleteSheet, saveCharacterSheet, loadSheetFromFile]);
+
+    const contextValue: CharacterContextType = useMemo(() => ({
+        character: characterContextValue,
+        manager: managerContextValue,
+        isLoading
+    }), [characterContextValue, managerContextValue, isLoading]);
+
+    return ('use client';
+
+import React, { useState } from 'react';
+import { useCharacter } from '@/components/character-sheet/character-provider';
+import AttributesPanel from '@/components/character-sheet/attributes-panel';
+import LevelPanel from '@/components/character-sheet/level-panel';
+import StatusPanel from '@/components/character-sheet/status-panel';
+import { Skeleton } from '@/components/ui/skeleton';
+import AptitudePanel from '@/components/character-sheet/aptitude-panel';
+import Navigation from '@/components/character-sheet/navigation';
+import Header from '@/components/character-sheet/header';
+import SheetManagerPanel from '@/components/character-sheet/sheet-manager-panel';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { Button } from '@/components/ui/button';
+import { BookMarked } from 'lucide-react';
+import Link from 'next/link';
+
+export default function NewCharacterPage() {
+  const { character, manager, isLoading } = useCharacter();
+  const [activeTab, setActiveTab] = useState<'status' | 'habilidades' | 'equipamento'>('status');
+
+  if (isLoading) {
+    return (
+     <>
+        <div className="h-[88px] w-full" />
+        <Skeleton className="h-14 w-full" />
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mt-4">
+            <Skeleton className="h-[560px] w-full" />
+            <Skeleton className="h-[560px] w-full" />
+            <div className="space-y-4">
+                <Skeleton className="h-[350px] w-full" />
+                <Skeleton className="h-[200px] w-full" />
+            </div>
+        </div>
+        <div className="h-[280px] w-full" />
+     </>
+    );
+  }
+
+  if (!character || !manager) {
+    return (
+        <div className="text-center py-10">
+            <p>Carregando dados do personagem...</p>
+        </div>
+    )
+  }
+
+  return (
+    <>
+        <Header
+            characterName={character.characterName}
+            setCharacterName={character.setCharacterName}
+            characterRace={character.characterRace}
+            setCharacterRace={character.setCharacterRace}
+        />
+        <Navigation activeTab={activeTab} onTabChange={setActiveTab as any} />
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start mt-4">
+            <div className="lg:col-span-1 space-y-4">
+                <AttributesPanel 
+                    attributes={character.attributes} 
+                    handleAttributeChange={character.handleAttributeChange} 
+                />
+            </div>
+            <div className="lg:col-span-1 space-y-4">
+                <LevelPanel 
+                    level={character.level} setLevel={character.setLevel} 
+                    xp={character.xp} setXp={character.setXp}
+                    currentSanity={character.currentSanity} maxSanity={character.maxSanity}
+                    mentalProblems={character.mentalProblems} setMentalProblems={character.setMentalProblems}
+                />
+            </div>
+            <div className="lg:col-span-1 space-y-4">
+                <StatusPanel
+                    currentHp={character.currentHp} setCurrentHp={character.setCurrentHp} maxHp={character.maxHp} setMaxHp={character.setMaxHp}
+                    currentMp={character.currentMp} setCurrentMp={character.setCurrentMp} maxMp={character.maxMp} setMaxMp={character.setMaxMp}
+                    currentSanity={character.currentSanity} setCurrentSanity={character.setCurrentSanity} maxSanity={character.maxSanity}
+                    restoreAllStats={character.restoreAllStats}
+                />
+                <AptitudePanel 
+                    naturalAptitude={character.naturalAptitude}
+                    setNaturalAptitude={character.setNaturalAptitude}
+                />
+            </div>
+        </div>
+        <SheetManagerPanel
+            savedSheets={manager.savedSheets}
+            characterId={character.characterId}
+            saveCharacterSheet={manager.saveCharacterSheet}
+            className="lg:col-span-3"
+        >
+                <div className="grid grid-cols-1 sm:grid-cols-1 gap-2">
+                <TooltipProvider>
+                    <Tooltip>
+                    <TooltipTrigger asChild>
+                        <Button asChild variant="outline" className="w-full">
+                        <Link href="/regras">
+                            <BookMarked /> Ver Regras
+                        </Link>
+                        </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                        <p>Abre a página com todas as regras e cálculos automáticos.</p>
+                    </TooltipContent>
+                    </Tooltip>
+                </TooltipProvider>
+            </div>
+        </SheetManagerPanel>
+    </>
+  );
+}
+        <CharacterContext.Provider value={contextValue}>
+            {children}
+        </CharacterContext.Provider>
+    );
+}
+
+export const useCharacter = () => {
+    const context = useContext(CharacterContext);
+    if (!context) {
+        throw new Error('useCharacter must be used within a CharacterProvider');
+    }
+    return context;
+};
